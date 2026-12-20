@@ -112,7 +112,7 @@ If the shortcut or previews stop working after an update, turn TabLite off and o
 ## Why it's fast
 
 - **Zero idle cost.** A single keyboard event tap; nothing runs until you press the shortcut.
-- **One system call** builds the window list (~3 ms), in front-to-back order, which matches recent use.
+- **One system call** builds the window list (~3 ms). It's ordered by recent use, which TabLite learns from the system's focus notifications instead of polling. Stacking order alone isn't enough: clicking an app in the Dock brings all of its windows forward.
 - **The UI never waits.** The panel appears with cached previews. Fresh ones are captured in the background, selected window first, and swapped in as they arrive.
 - **Small previews.** Previews are kept at tile size, not full resolution.
 - **Warm start.** The one-time setup cost (~300 ms) is paid at launch, not the first time you switch.

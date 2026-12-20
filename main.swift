@@ -2,7 +2,8 @@
 //
 // Design goals: instant response on old Intel Macs.
 //  - one CGEventTap (no polling, no timers while idle)
-//  - window list comes from CGWindowListCopyWindowInfo, which is already front-to-back
+//  - window list comes from one CGWindowListCopyWindowInfo call, ordered by recent use, which
+//    is tracked from AX focus notifications (events only, nothing runs while idle)
 //  - panel is shown immediately with cached thumbnails, fresh ones are captured on a
 //    background queue and swapped in; a quick tap of the shortcut never shows the panel at all
 //  - plain CALayers, no animations; the glass blur is done by the system on the GPU
@@ -108,9 +109,86 @@ func listWindows(on screen: NSScreen? = nil) -> [Win] {
         out.append(Win(id: CGWindowID(num), pid: pid,
                        app: d[kCGWindowOwnerName as String] as? String ?? "",
                        title: d[kCGWindowName as String] as? String ?? ""))
-        if out.count >= 48 { break }
     }
-    return out
+    // The window in front stays first (it's the one in use, even if a focus event was missed),
+    // then most recently focused; windows never seen focused follow in stacking order.
+    let ranked = out.enumerated().sorted { a, b in
+        if a.offset == 0 || b.offset == 0 { return a.offset == 0 }
+        let sa = focusStamp[a.element.id] ?? 0, sb = focusStamp[b.element.id] ?? 0
+        return sa != sb ? sa > sb : a.offset < b.offset
+    }
+    return ranked.prefix(48).map { $0.element }
+}
+
+// MARK: - Recently used
+
+/// When each window last had focus (higher = more recent). The switcher lists windows in this
+/// order rather than in stacking order: clicking an app in the Dock brings *all* of its windows
+/// forward, so stacking order would put the app's other windows ahead of the one you just left.
+/// Fed by events only, never polled: per-app AX focus notifications, app activations, our own switches.
+var focusStamp: [CGWindowID: UInt64] = [:]
+var focusClock: UInt64 = 0
+
+func stamp(_ id: CGWindowID) {
+    focusClock += 1
+    focusStamp[id] = focusClock
+    if focusStamp.count > 1000 {   // closed windows' IDs are never reused: keep the newest few hundred
+        let keep = focusStamp.sorted { $0.value > $1.value }.prefix(300)
+        focusStamp = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+    }
+}
+
+func stampWindow(_ win: AXUIElement) {
+    var id: CGWindowID = 0
+    if _AXUIElementGetWindow(win, &id) == .success, id != 0 { stamp(id) }
+}
+
+private let focusCallback: AXObserverCallback = { _, element, _, _ in stampWindow(element) }
+
+/// One AX observer per app, for its "focused window changed" notification.
+var focusObservers: [pid_t: AXObserver] = [:]
+
+func watchFocus(_ pid: pid_t) {
+    guard focusObservers[pid] == nil, pid != getpid() else { return }
+    var made: AXObserver?
+    guard AXObserverCreate(pid, focusCallback, &made) == .success, let obs = made else { return }
+    let ax = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(ax, 0.1)
+    // Fails without Accessibility permission or while the app is still starting up: it's then
+    // retried on the app's next activation.
+    guard AXObserverAddNotification(obs, ax, kAXFocusedWindowChangedNotification as CFString, nil) == .success else { return }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+    focusObservers[pid] = obs
+}
+
+/// Activating an app (e.g. from the Dock) doesn't change which of its windows has focus, so no
+/// focus notification arrives: ask the app for its focused window instead.
+func stampFocusedWindow(of pid: pid_t) {
+    let ax = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(ax, 0.1)
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+          let r = ref, CFGetTypeID(r) == AXUIElementGetTypeID() else { return }
+    stampWindow(r as! AXUIElement)
+}
+
+func startTrackingFocus() {
+    for w in listWindows().reversed() { stamp(w.id) }   // seed: current stacking order, front newest
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        watchFocus(app.processIdentifier)
+    }
+    let nc = NSWorkspace.shared.notificationCenter
+    nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
+        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.activationPolicy == .regular else { return }
+        watchFocus(app.processIdentifier)
+        stampFocusedWindow(of: app.processIdentifier)
+    }
+    nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { n in
+        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let obs = focusObservers.removeValue(forKey: app.processIdentifier) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+    }
 }
 
 /// Capture one window at 1x and shrink it to at most maxW x maxH pixels.
@@ -543,7 +621,11 @@ final class Switcher {
         guard active else { return }
         let target = wins.indices.contains(sel) ? wins[sel] : nil
         hide()
-        if let t = target { focus(t) }
+        if let t = target {
+            if let f = wins.first { stamp(f.id) }   // the window we leave, then the one we go to
+            stamp(t.id)
+            focus(t)
+        }
     }
 }
 
@@ -862,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         if !switcher.canCapture { CGRequestScreenCaptureAccess() }
+        startTrackingFocus()
         switcher.warmUp()
 
         installRestoreHandlers()
